@@ -1,0 +1,243 @@
+import pandas as pd
+from typing import List, Union, Callable
+from datetime import datetime
+from typing import Iterable
+from copy import deepcopy
+from src.structural_model.variable_spec import VariableSpec
+import matplotlib.pyplot as plt 
+from src.structural_model.variable_transformer import transform_column, transform_value, reverse_transform_value
+import statsmodels.api as sm
+
+class LinearPredictor:
+    """A custom class for making linear predictions using Ordinary Least Squares (OLS) method. We need full control to implement recursive error correction and things like that"""
+    def __init__(self, df: pd.DataFrame, recursive_func: Callable = None, **recursive_kwargs):
+        """
+        Initialize the LinearPredictor.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Input dataframe with datetime index
+        recursive_func : Callable, optional
+            A function to update the dataframe recursively during prediction.
+            Called after each prediction is made and saved.
+            Takes parameters:
+                - current_idx: current index being predicted
+                - df: the full dataframe with all data
+                - **kwargs: additional parameters passed from initialization
+            The function can modify the dataframe in-place.
+        recursive_kwargs : dict
+            Additional keyword arguments for the recursive function.
+            
+        Notes
+        -----
+        The class also tracks:
+        - last_month: last month for which we have observations, start forecasting the month after 
+        - first_month: first month for which we want to start estimation
+        - exogenous_colnames: column names of the predictive variables
+        - endogenous_colname: column name of the variable to be predicted
+        """
+        self.df = df.copy()
+        self.recursive_func = recursive_func
+        self.recursive_kwargs = recursive_kwargs
+        self.exogenous_colnames: List[str] = []  # predictive variables
+        self.endogenous_colname: str | None = None  # variable to be predicted
+        self.last_month: Union[datetime, str, None] = None
+        self.first_month: Union[datetime, str, None] = None
+        self.estimation_window: Union[Iterable, None] = None
+        self.endogenous_specification: Union[VariableSpec, None] = None  # specification for variable to be predicted
+        self.exogenous_specification: Union[VariableSpec, Iterable[VariableSpec], None] = None  # specification for predictive variables
+        self.include_constant: bool = False
+        self.fitted_model = None
+
+    def _construct_exogenous_columns(self):
+        """
+        Add the predictive (exogenous) variables as columns to the dataframe.
+        """
+        # Add the constant if instructed
+        if self.include_constant:
+            self.exogenous_colnames.insert(0, 'const')
+            self.df.insert(0, 'const', 1.0) 
+
+        # Apply the transformations from the variable specifications to the relevant columns
+        for var_spec in self.exogenous_specification:
+            self.df, colname_temp = transform_column(
+                self.df,
+                var_spec.name,
+                var_spec.diff_order,
+                var_spec.log_transform,
+                var_spec.lag_order
+            )
+            self.exogenous_colnames.append(colname_temp)
+
+    def _construct_endogenous_column(self):
+        """
+        Add the transformed target (endogenous) variable as a column to the dataframe.
+        """
+        # Apply the transformations from the variable specification to the relevant column
+        self.df, self.endogenous_colname = transform_column(
+            self.df,
+            self.endogenous_specification.name,
+            self.endogenous_specification.diff_order,
+            self.endogenous_specification.log_transform,
+            self.endogenous_specification.lag_order
+        )
+
+    def _save_residual_plot(self):
+
+        # write model summary 
+        summary_table = self.fitted_model.summary2().tables[1]
+        summary_table["r_squared"] = self.fitted_model.rsquared
+        summary_table.to_excel(r'G:\EBO\ECMO\NIPE\NIPE_automated\_temp' + '\\' + self.endogenous_specification.name + '_regression_summary.xlsx')
+
+        # for the pdf
+        with open(r'G:\EBO\ECMO\NIPE\NIPE_automated\_temp' + '\\' + self.endogenous_specification.name + '_latex.txt', 'w') as fhl:
+            fhl.write(self.fitted_model.summary().as_latex())
+
+        # write away the residuals and a plot
+        self.fitted_model.resid.to_excel(r'G:\EBO\ECMO\NIPE\NIPE_automated\_temp' + '\\' + self.endogenous_specification.name + '_residuals.xlsx')
+
+        # for the pdf
+        fig = plt.figure()
+        plt.plot(self.estimation_window, self.fitted_model.resid)
+        plt.axhline(y=0, color='r', linestyle='--')
+        plt.title(self.endogenous_specification.name)
+        plt.xlabel("Time")
+        plt.ylabel("Residuals")
+        fig.savefig(r'G:\EBO\ECMO\NIPE\NIPE_automated\_temp' + '\\' + self.endogenous_specification.name + '.jpg')
+        plt.close()
+
+    def fit(self, endogenous_specification: VariableSpec, exogenous_specification: Union[VariableSpec, Iterable[VariableSpec]], last_month: Union[datetime, str], first_month: Union[datetime, str, None] = None, include_constant: bool = False):
+        """
+        Fit the linear model.
+        
+        Parameters:
+        -----------
+        endogenous_specification : VariableSpec
+            Specification for the target variable to be predicted
+        exogenous_specification : Union[VariableSpec, Iterable[VariableSpec]]
+            Specification(s) for the predictive variables
+        last_month : Union[datetime, str]
+            Last month of data to use in estimation
+        first_month : Union[datetime, str, None]
+            First month of data to use in estimation
+        include_constant : bool
+            Whether to include a constant term in the regression
+        """
+        # Initialize
+        self.endogenous_specification = deepcopy(endogenous_specification)
+        self.exogenous_specification = deepcopy(exogenous_specification)
+        if isinstance(self.exogenous_specification, VariableSpec):
+            self.exogenous_specification = [self.exogenous_specification]
+        self.include_constant = include_constant
+
+        # Add the relevant columns from the specification to the dataframe, save the column names 
+        self._construct_endogenous_column()
+        self._construct_exogenous_columns()
+
+        # Ensure they are in datetime format
+        self.last_month = pd.to_datetime(last_month)
+        self.first_month = pd.to_datetime(first_month) if first_month is not None else None
+
+        # If first month is left unspecified we use the first index for which all relevant variables are present
+        if self.first_month is None:
+            self.first_month = self.df.loc[:, self.exogenous_colnames + [self.endogenous_colname]].dropna().index[0]
+
+        # Construct the estimation window
+        self.estimation_window = pd.date_range(
+            start=self.first_month,
+            end=self.last_month,
+            freq='MS'
+        )
+
+        # Fit the model using basic statsmodels implementation
+        self.fitted_model = sm.OLS(
+            endog=self.df.loc[self.estimation_window, [self.endogenous_colname]],
+            exog=self.df.loc[self.estimation_window, self.exogenous_colnames]
+        ).fit()
+
+        # Save the residual plots
+        self._save_residual_plot()
+
+    def _make_prediction_for_idx(self, index):
+        exog_for_idx = self.df.loc[index, self.exogenous_colnames]
+        return self.fitted_model.predict(exog=exog_for_idx).values[0]
+
+    def predict(self, start: Union[datetime, str, None] = None, end: Union[datetime, str, None] = None, steps_ahead: int = 12):
+        """
+        Make predictions using the fitted model.
+        
+        Parameters
+        ----------
+        start : Union[datetime, str, None], optional
+            Start date for predictions. If None, starts one month after last_month.
+        end : Union[datetime, str, None], optional
+            End date for predictions. If None, predicts for steps_ahead periods.
+        steps_ahead : int, optional
+            Number of steps ahead to predict if end is None.
+            
+        Returns
+        -------
+        pd.Series
+            Predicted values for the endogenous variable.
+        """
+        # Use steps_ahead if provided
+        if steps_ahead is not None:
+            self.steps_ahead = steps_ahead
+
+        # Use start date or one month after last_month
+        if start is None:
+            self.start = self.last_month + pd.DateOffset(months=1)
+        else:
+            self.start = pd.to_datetime(start)
+
+        # Use end date or steps_ahead periods
+        if end is not None:
+            self.end = pd.to_datetime(end)
+            self.forecast_window = pd.date_range(start=self.start, end=self.end, freq='MS')
+        else:
+            self.forecast_window = pd.date_range(start=self.start, periods=self.steps_ahead, freq='MS')
+
+        # Make the prediction for each index in the forecast window
+        for index in self.forecast_window:
+            # Make prediction for the endogenous variable
+            prediction = self._make_prediction_for_idx(index)
+            
+            # Save the prediction
+            self.df.loc[index, self.endogenous_colname] = prediction
+
+            # Convert it back to a level prediction for the base column
+            level_prediction = reverse_transform_value(
+                variable_spec=self.endogenous_specification,
+                transformed_value=prediction,
+                base_df=self.df,
+                date=index
+            )
+            self.df.loc[index, self.endogenous_specification.name] = level_prediction
+
+            # Built-in recursion: update transformed columns for the basic case
+            for var_spec in self.exogenous_specification:
+                if var_spec.name == self.endogenous_specification.name:
+                    # We determine the relevant index for the transformed value (lag order requires us to assign it to a future date)
+                    relevant_index = index + pd.DateOffset(months=var_spec.lag_order)
+
+                    # We transform the value
+                    transformed_val = transform_value(
+                        variable_spec=var_spec,
+                        date=relevant_index,
+                        base_df=self.df
+                    )
+
+                    self.df.loc[relevant_index, var_spec.get_transformed_column_name()] = transformed_val
+            
+            # Apply custom recursive function if provided
+            if self.recursive_func is not None:
+                # Call the recursive function with the stored kwargs
+                self.recursive_func(
+                    current_idx=index,
+                    df=self.df,
+                    **self.recursive_kwargs
+                )
+                # The function can modify self.df directly, no need to handle return values
+
+        return self.df.loc[self.forecast_window, self.endogenous_specification.name]
